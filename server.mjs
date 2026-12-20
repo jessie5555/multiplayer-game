@@ -14,7 +14,7 @@ var CONFIG = {
   startingTerritoryWidth: 140,
   startingTroops: 5e4,
   neutralClaimCost: 0.012,
-  diffusionRate: 0.15,
+  diffusionRate: 0.2,
   directedFlowRate: 0.92,
   directedStride: 4,
   roadSpeedMultiplier: 7,
@@ -26,34 +26,48 @@ var CONFIG = {
   orderSettleRadius: 18,
   maxOrdersPerPlayer: 12,
   kingProductionPerTick: 300,
-  kingProductionRadius: 12,
+  kingProductionRadius: 42,
+  kingSeedRadius: 12,
+  kingSpreadRadius: 125,
+  kingSpreadStride: 5,
+  kingSpreadFraction: 0.55,
   wallDefenseBonus: 1.5,
-  wallDefenseRadius: 15,
-  wallRadius: 7,
-  pieceHealth: { pawn: 5e3, bishop: 1500, rook: 2e3, knight: 800, king: 4e3, queen: 2300 },
-  pieceSpeed: { pawn: 0.5, bishop: 2.5, rook: 2.5, knight: 3.75, king: 0.75, queen: 2.75 },
-  rookFireCooldownTicks: 50,
-  rookRange: 120,
-  rookDamage: 300,
-  knightJumpDistance: 60,
+  wallDefenseRadius: 26,
+  wallRadius: 18,
+  pieceHealth: { pawn: 8500, bishop: 1500, rook: 2e3, knight: 800, king: 4e3, queen: 2300, commander: 2100, engineer: 1600, scout: 850 },
+  pieceSpeed: { pawn: 0.5, bishop: 2.5, rook: 2.5, knight: 6, king: 0.75, queen: 2.75, commander: 3.5, engineer: 3, scout: 6 },
+  rookFireCooldownTicks: 30,
+  rookRange: 240,
+  scoutRookRange: 360,
+  scoutRadius: 135,
+  rookDamage: 800,
+  rookPieceDamage: 240,
+  rookBlastRadius: 13,
+  knightJumpDistance: 140,
   knightSpawnTroops: 500,
   knightLandingRadius: 5,
   queenRadius: 55,
   queenFlowBonus: 1.55,
   queenAttackBonus: 1.2,
   contactRadius: 8,
-  siegeRadius: 13,
+  siegeRadius: 24,
   contactDamage: 0.2,
   siegeDamage: 0.32,
   focusedAttackBonus: 2.8,
   titanAttackRange: 14,
-  titanAttackDamage: { pawn: 10, bishop: 18, rook: 12, knight: 45, king: 15, queen: 38 },
+  titanAttackDamage: { pawn: 10, bishop: 18, rook: 12, knight: 45, king: 15, queen: 38, commander: 24, engineer: 12, scout: 10 },
+  commanderRallyRadius: 125,
+  engineerRoadRadius: 2,
   titanSupportRadius: 5,
   titanSupportThreshold: 1.8,
   titanSupportMaxBonus: 2,
   roomCapacity: 2,
   maxRooms: 2,
   reconnectGraceMs: 9e4
+};
+var knightOffsets = () => {
+  const d = CONFIG.knightJumpDistance, h = d / 2;
+  return [[d, h], [d, -h], [-d, h], [-d, -h], [h, d], [h, -d], [-h, d], [-h, -d]];
 };
 
 // shared/simulation.ts
@@ -82,6 +96,11 @@ var Simulation = class {
   incoming2;
   sent;
   pieces = [];
+  shots = [];
+  shotId = 1;
+  spreadDir;
+  spreadPower;
+  spreadKey = "";
   targets = [null, null];
   tick = 0;
   winner = 0;
@@ -95,6 +114,8 @@ var Simulation = class {
     this.density = new Float32Array(this.length);
     this.road = new Uint8Array(this.length);
     this.blocked = new Uint8Array(this.length);
+    this.spreadDir = [new Uint8Array(this.length), new Uint8Array(this.length)];
+    this.spreadPower = [new Uint8Array(this.length), new Uint8Array(this.length)];
     this.wallId = new Uint16Array(this.length);
     this.orderId = new Uint16Array(this.length);
     this.orderMass = new Float32Array(this.length);
@@ -125,9 +146,14 @@ var Simulation = class {
     for (const p of [1, 2]) {
       const sx = (f) => p === 1 ? Math.floor(w * f) : n - 1 - Math.floor(w * f);
       const sy = (f) => clamp(Math.floor(n * f), 0, n - 1);
-      for (let j = 0; j < 20; j++) this.addPiece(p, "pawn", sx(0.86), sy((j + 0.5) / 20));
+      for (let j = 0; j < 10; j++) this.addPiece(p, "pawn", sx(0.86), sy((j + 0.5) / 10));
       for (const y of [0.18, 0.5, 0.82]) this.addPiece(p, "king", sx(0.18), sy(y));
       this.addPiece(p, "queen", sx(0.44), sy(0.5));
+      this.addPiece(p, "commander", sx(0.62), sy(0.5));
+      for (const y of [0.34, 0.66]) {
+        this.addPiece(p, "engineer", sx(0.3), sy(y));
+        this.addPiece(p, "scout", sx(0.68), sy(y));
+      }
       for (const y of [0.25, 0.75]) {
         this.addPiece(p, "rook", sx(0.62), sy(y));
         this.addPiece(p, "bishop", sx(0.4), sy(y));
@@ -178,6 +204,10 @@ var Simulation = class {
       this.targets[player - 1] = order.target;
       return true;
     }
+    if (cmd.type === "rally") {
+      const p2 = this.pieces.find((p3) => p3.id === cmd.pieceId && p3.owner === player && p3.kind === "commander");
+      return !!p2 && this.command(player, { type: "order", source: { x: p2.x, y: p2.y }, radius: CONFIG.commanderRallyRadius, target: { x: p2.x, y: p2.y }, targetId: p2.id, mode: "defend" });
+    }
     if (cmd.type === "titanAttack") {
       const p2 = this.pieces.find((p3) => p3.id === cmd.pieceId && p3.owner === player), q = this.pieces.find((p3) => p3.id === cmd.targetId && p3.owner !== player);
       if (!p2 || !q) return false;
@@ -211,6 +241,11 @@ var Simulation = class {
       case "queen":
         legal = line || diag;
         break;
+      case "commander":
+      case "engineer":
+      case "scout":
+        legal = true;
+        break;
       case "knight":
         legal = ax === CONFIG.knightJumpDistance && ay === CONFIG.knightJumpDistance / 2 || ay === CONFIG.knightJumpDistance && ax === CONFIG.knightJumpDistance / 2;
         break;
@@ -224,6 +259,9 @@ var Simulation = class {
   circle(x, y, r, fn) {
     for (let yy = Math.max(0, y - r); yy <= Math.min(this.n - 1, y + r); yy++) for (let xx = Math.max(0, x - r); xx <= Math.min(this.n - 1, x + r); xx++) if ((xx - x) ** 2 + (yy - y) ** 2 <= r * r) fn(this.at(xx, yy));
   }
+  square(x, y, r, fn) {
+    for (let yy = Math.max(0, y - r); yy <= Math.min(this.n - 1, y + r); yy++) for (let xx = Math.max(0, x - r); xx <= Math.min(this.n - 1, x + r); xx++) fn(this.at(xx, yy));
+  }
   rebuildInfluence() {
     this.blocked.fill(0);
     this.wallId.fill(0);
@@ -231,15 +269,15 @@ var Simulation = class {
     this.commandAura.fill(0);
     for (const p of this.pieces) {
       if (p.kind === "pawn") {
-        this.circle(p.x, p.y, CONFIG.wallRadius, (i) => {
+        this.square(p.x, p.y, CONFIG.wallRadius, (i) => {
           this.blocked[i] = p.owner;
           this.wallId[i] = p.id;
         });
-        this.circle(p.x, p.y, CONFIG.wallDefenseRadius, (i) => this.defense[i] |= p.owner);
+        this.square(p.x, p.y, CONFIG.wallDefenseRadius, (i) => this.defense[i] |= p.owner);
       }
       if (p.kind === "queen") this.circle(p.x, p.y, CONFIG.queenRadius, (i) => this.commandAura[i] |= p.owner);
     }
-    for (const p of this.pieces) if (p.kind === "pawn") this.circle(p.x, p.y, CONFIG.wallRadius, (i) => {
+    for (const p of this.pieces) if (p.kind === "pawn") this.square(p.x, p.y, CONFIG.wallRadius, (i) => {
       const mass = this.density[i];
       if (mass <= 0) return;
       const x = i % this.n, y = Math.floor(i / this.n), dx = x - p.x, dy = y - p.y;
@@ -247,7 +285,7 @@ var Simulation = class {
       for (let r = CONFIG.wallRadius + 1; r <= CONFIG.wallRadius + 4 && j < 0; r++) {
         const angle = Math.atan2(dy, dx);
         for (let a = 0; a < 8; a++) {
-          const rad = angle + a * Math.PI / 4, xx = p.x + Math.round(Math.cos(rad) * r), yy = p.y + Math.round(Math.sin(rad) * r);
+          const rad = angle + a * Math.PI / 4, cs = Math.cos(rad), sn = Math.sin(rad), m = Math.max(Math.abs(cs), Math.abs(sn)), xx = p.x + Math.round(cs * r / m), yy = p.y + Math.round(sn * r / m);
           if (this.inBounds(xx, yy)) {
             const k = this.at(xx, yy);
             if (!this.blocked[k] && (!this.owner[k] || this.owner[k] === this.owner[i])) {
@@ -294,7 +332,7 @@ var Simulation = class {
           p.target = null;
         } else {
           const dx = q.x - p.x, dy = q.y - p.y, dist = Math.hypot(dx, dy), range = p.kind === "rook" ? CONFIG.rookRange : CONFIG.titanAttackRange + (q.kind === "pawn" ? CONFIG.wallRadius : 0);
-          if (dist <= range && (p.kind !== "rook" || dx === 0 || dy === 0)) {
+          if (p.kind === "rook" ? this.canShell(p, q.x, q.y) : dist <= range) {
             p.target = null;
             p.credit = 0;
             continue;
@@ -302,7 +340,7 @@ var Simulation = class {
           if (p.kind === "knight") {
             if (!p.target) {
               let best = dist;
-              for (const [a, b] of [[60, 30], [60, -30], [-60, 30], [-60, -30], [30, 60], [30, -60], [-30, 60], [-30, -60]]) {
+              for (const [a, b] of knightOffsets()) {
                 const x = p.x + a, y = p.y + b, d = Math.hypot(q.x - x, q.y - y);
                 if (this.inBounds(x, y) && !this.blocked[this.at(x, y)] && d < best) {
                   best = d;
@@ -310,6 +348,8 @@ var Simulation = class {
                 }
               }
             }
+          } else if (["commander", "engineer", "scout"].includes(p.kind)) {
+            p.target = { x: q.x, y: q.y };
           } else if (p.kind === "bishop") {
             const amount = Math.max(1, Math.min(Math.abs(dx) || Math.abs(dy), Math.abs(dy) || Math.abs(dx)));
             p.target = { x: clamp(p.x + Math.sign(dx || 1) * amount, 0, this.n - 1), y: clamp(p.y + Math.sign(dy || 1) * amount, 0, this.n - 1) };
@@ -345,20 +385,26 @@ var Simulation = class {
       while (p.credit >= 1 && p.target) {
         const dx = Math.sign(p.target.x - p.x), dy = Math.sign(p.target.y - p.y), x = p.x + dx, y = p.y + dy;
         let obstruction = !this.inBounds(x, y) || this.wallId[this.at(x, y)] !== 0 && this.wallId[this.at(x, y)] !== p.id || this.pieces.some((q) => q.id !== p.id && q.x === x && q.y === y);
-        if (!obstruction && p.kind === "pawn") this.circle(x, y, CONFIG.wallRadius, (i) => {
+        if (!obstruction && p.kind === "pawn") this.square(x, y, CONFIG.wallRadius, (i) => {
           if (this.wallId[i] && this.wallId[i] !== p.id) obstruction = true;
         });
-        if (!obstruction && p.kind === "pawn" && this.pieces.some((q) => q.id !== p.id && Math.hypot(q.x - x, q.y - y) <= CONFIG.wallRadius)) obstruction = true;
+        if (!obstruction && p.kind === "pawn" && this.pieces.some((q) => q.id !== p.id && Math.max(Math.abs(q.x - x), Math.abs(q.y - y)) <= CONFIG.wallRadius)) obstruction = true;
         if (obstruction) {
           p.target = null;
           p.credit = 0;
           break;
         }
         if (p.kind === "bishop") this.road[this.at(p.x, p.y)] = 1;
+        if (p.kind === "engineer") this.square(p.x, p.y, CONFIG.engineerRoadRadius, (i) => {
+          if (!this.blocked[i]) this.road[i] = 1;
+        });
         p.x = x;
         p.y = y;
         p.credit--;
         if (p.kind === "bishop") this.road[this.at(x, y)] = 1;
+        if (p.kind === "engineer") this.square(x, y, CONFIG.engineerRoadRadius, (i) => {
+          if (!this.blocked[i]) this.road[i] = 1;
+        });
         if (p.kind === "pawn" || p.kind === "queen") {
           this.influenceDirty = true;
           if (p.kind === "pawn") this.rebuildInfluence();
@@ -372,10 +418,17 @@ var Simulation = class {
     if (this.influenceDirty) this.rebuildInfluence();
   }
   produce() {
-    for (const p of this.pieces) if (p.kind === "king") {
+    const kings = this.pieces.filter((p) => p.kind === "king"), key = kings.map((p) => p.id + ":" + p.x + ":" + p.y).join("|");
+    const changed = key !== this.spreadKey;
+    if (changed) {
+      this.spreadKey = key;
+      for (const a of [...this.spreadDir, ...this.spreadPower]) a.fill(0);
+    }
+    for (const p of kings) {
       const cells = [];
       this.circle(p.x, p.y, CONFIG.kingProductionRadius, (i) => {
-        if (!this.blocked[i] && (this.owner[i] === p.owner || this.owner[i] === 0)) cells.push(i);
+        const x = i % this.n, y = Math.floor(i / this.n);
+        if (!this.blocked[i] && (this.owner[i] === p.owner || this.owner[i] === 0 && Math.hypot(x - p.x, y - p.y) <= CONFIG.kingSeedRadius)) cells.push(i);
       });
       const portion = CONFIG.kingProductionPerTick / Math.max(cells.length, 1);
       for (const i of cells) {
@@ -385,6 +438,15 @@ var Simulation = class {
           this.density[i] += portion - CONFIG.neutralClaimCost;
         } else this.density[i] += portion;
       }
+      if (changed) this.circle(p.x, p.y, CONFIG.kingSpreadRadius, (i) => {
+        const dx = i % this.n - p.x, dy = Math.floor(i / this.n) - p.y, dist = Math.hypot(dx, dy);
+        if (!dist) return;
+        const strength = Math.round(255 * (1 - dist / CONFIG.kingSpreadRadius));
+        if (strength <= this.spreadPower[p.owner - 1][i]) return;
+        const ux = Math.abs(dx) < Math.abs(dy) * 0.42 ? 0 : Math.sign(dx), uy = Math.abs(dy) < Math.abs(dx) * 0.42 ? 0 : Math.sign(dy);
+        this.spreadDir[p.owner - 1][i] = 1 + (uy + 1) * 3 + ux + 1;
+        this.spreadPower[p.owner - 1][i] = strength;
+      });
     }
   }
   flow() {
@@ -406,7 +468,7 @@ var Simulation = class {
         else {
           this.orderTable[order.id] = void 0;
         }
-        if (order.mode === "attack") stops.set(order.id, target?.kind === "pawn" ? 8 : 4);
+        if (order.mode === "attack") stops.set(order.id, target?.kind === "pawn" ? CONFIG.wallRadius + 2 : 4);
       }
     }
     for (let y = 0, i = 0; y < n; y++) for (let x = 0; x < n; x++, i++) {
@@ -485,6 +547,27 @@ var Simulation = class {
       ids[i] = tagged > 1e-4 ? ids[i] : 0;
       const idle = Math.max(0, d - tag);
       let natural = 0;
+      if (this.spreadDir[p - 1][i] && idle > 1e-3) {
+        const dir = this.spreadDir[p - 1][i] - 1, ux = dir % 3 - 1, uy = Math.floor(dir / 3) - 1;
+        let xx = x, yy = y, j = i;
+        for (let k = 0; k < CONFIG.kingSpreadStride; k++) {
+          const nx = xx + ux, ny = yy + uy;
+          if (nx < 0 || nx >= n || ny < 0 || ny >= n) break;
+          const ni = ny * n + nx;
+          if (blocked[ni] || ux && uy && (blocked[yy * n + nx] || blocked[ny * n + xx])) break;
+          j = ni;
+          xx = nx;
+          yy = ny;
+          if (own[j] !== p) break;
+        }
+        if (j !== i) {
+          const amount = idle * CONFIG.kingSpreadFraction * this.spreadPower[p - 1][i] / 255;
+          if (own[j] !== 0 || amount > CONFIG.neutralClaimCost) {
+            inc[j] += amount;
+            natural += amount;
+          }
+        }
+      }
       for (let dir = 0; dir < 4; dir++) {
         const j = dir === 0 ? x > 0 ? i - 1 : -1 : dir === 1 ? x < n - 1 ? i + 1 : -1 : dir === 2 ? y > 0 ? i - n : -1 : y < n - 1 ? i + n : -1;
         if (j < 0 || blocked[j]) continue;
@@ -558,39 +641,60 @@ var Simulation = class {
       return true;
     });
   }
+  canShell(rook, x, y) {
+    const d = Math.hypot(x - rook.x, y - rook.y);
+    return d <= CONFIG.rookRange || d <= CONFIG.scoutRookRange && this.pieces.some((p) => p.owner === rook.owner && p.kind === "scout" && p.hp > 0 && Math.hypot(x - p.x, y - p.y) <= CONFIG.scoutRadius);
+  }
   artillery() {
-    for (const p of this.pieces) if (p.kind === "rook") {
+    this.shots = this.shots.filter((s) => this.tick - s.tick <= 9);
+    for (const p of this.pieces) if (p.kind === "rook" && p.hp > 0) {
       if (p.cooldown > 0) {
         p.cooldown--;
         continue;
       }
-      p.cooldown = CONFIG.rookFireCooldownTicks - 1;
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        let budget = CONFIG.rookDamage;
-        for (let step = 1; step <= CONFIG.rookRange && budget > 0; step++) {
-          const x = p.x + dx * step, y = p.y + dy * step;
-          if (!this.inBounds(x, y)) break;
-          const i = this.at(x, y);
-          if (this.owner[i] === other(p.owner) && this.density[i] > 0) {
-            const lost = Math.min(budget, this.density[i]);
-            this.density[i] -= lost;
-            budget -= lost;
+      let target, best = 0;
+      const explicit = this.pieces.find((q) => q.id === p.attackId && q.owner !== p.owner && q.hp > 0 && this.canShell(p, q.x, q.y));
+      if (explicit) target = explicit;
+      else {
+        for (const q of this.pieces) if (q.owner !== p.owner && q.hp > 0 && this.canShell(p, q.x, q.y)) {
+          const score = 15 + Math.max(0, 1 - q.hp / q.maxHp) * 8 - Math.hypot(q.x - p.x, q.y - p.y) / CONFIG.scoutRookRange;
+          if (score > best) {
+            best = score;
+            target = q;
           }
-          for (const q of this.pieces) if (q.owner !== p.owner && Math.abs(q.x - x) <= 1 && Math.abs(q.y - y) <= 1 && budget > 0) {
-            const hit = Math.min(budget, 100);
-            q.hp -= hit * 0.35;
-            budget -= hit;
+        }
+        const r = CONFIG.scoutRookRange;
+        for (let y2 = Math.max(0, p.y - r); y2 <= Math.min(this.n - 1, p.y + r); y2 += 12) for (let x2 = Math.max(0, p.x - r); x2 <= Math.min(this.n - 1, p.x + r); x2 += 12) {
+          const i = this.at(x2, y2);
+          if (this.owner[i] !== other(p.owner) || this.density[i] < 0.3 || !this.canShell(p, x2, y2)) continue;
+          const score = this.density[i] * 3;
+          if (score > best) {
+            best = score;
+            target = { x: x2, y: y2 };
           }
-          if (this.blocked[i]) break;
         }
       }
+      if (!target) continue;
+      p.cooldown = CONFIG.rookFireCooldownTicks - 1;
+      const x = target.x, y = target.y, cells = [];
+      let total = 0;
+      this.circle(x, y, CONFIG.rookBlastRadius, (i) => {
+        if (this.owner[i] === other(p.owner) && this.density[i] > 0) {
+          cells.push(i);
+          total += this.density[i];
+        }
+      });
+      const frac = Math.min(1, CONFIG.rookDamage / Math.max(1, total));
+      for (const i of cells) this.density[i] *= 1 - frac;
+      for (const q of this.pieces) if (q.owner !== p.owner && Math.hypot(q.x - x, q.y - y) <= CONFIG.rookBlastRadius + (q.kind === "pawn" ? CONFIG.wallRadius : 0)) q.hp -= CONFIG.rookPieceDamage * (q.kind === "pawn" ? 0.6 : 1);
+      this.shots.push({ id: this.shotId++, owner: p.owner, from: { x: p.x, y: p.y }, to: { x, y }, tick: this.tick, radius: CONFIG.rookBlastRadius });
     }
   }
   contact() {
     for (const p of this.pieces) {
       let enemy = 0, focused = 0;
       const radius = p.kind === "pawn" ? CONFIG.siegeRadius : CONFIG.contactRadius;
-      this.circle(p.x, p.y, radius, (i) => {
+      (p.kind === "pawn" ? this.square.bind(this) : this.circle.bind(this))(p.x, p.y, radius, (i) => {
         if (this.owner[i] === other(p.owner)) {
           enemy += this.density[i];
           const order = this.orderTable[this.orderId[i]];
@@ -599,11 +703,11 @@ var Simulation = class {
       });
       p.hp -= (enemy + focused * (CONFIG.focusedAttackBonus - 1)) * (p.kind === "pawn" ? CONFIG.siegeDamage : CONFIG.contactDamage);
     }
-    for (const p of this.pieces) if (p.attackId && p.hp > 0) {
+    for (const p of this.pieces) if (p.attackId && p.hp > 0 && p.kind !== "rook") {
       const q = this.pieces.find((q2) => q2.id === p.attackId && q2.owner !== p.owner && q2.hp > 0);
       if (!q) continue;
-      const range = p.kind === "rook" ? CONFIG.rookRange : CONFIG.titanAttackRange + (q.kind === "pawn" ? CONFIG.wallRadius : 0), dx = q.x - p.x, dy = q.y - p.y;
-      if (Math.hypot(dx, dy) > range || p.kind === "rook" && dx !== 0 && dy !== 0) continue;
+      const range = CONFIG.titanAttackRange + (q.kind === "pawn" ? CONFIG.wallRadius : 0), dx = q.x - p.x, dy = q.y - p.y;
+      if (Math.hypot(dx, dy) > range) continue;
       const steps = Math.max(Math.abs(dx), Math.abs(dy));
       let obstructed = false;
       for (let k = 1; k < steps; k++) {
@@ -719,7 +823,7 @@ var sendState = (r, force = false) => {
     const packet = encodeMap(map, force ? null : s.previous, sim.tick);
     s.socket.send(packet, { binary: true });
     s.previous = map;
-    json(s.socket, { type: "state", tick: sim.tick, stats: sim.stats, pieces: sim.pieces, targets: sim.targets, orders: sim.orders, winner: sim.winner, paused: !active(r) });
+    json(s.socket, { type: "state", tick: sim.tick, stats: sim.stats, pieces: sim.pieces, targets: sim.targets, orders: sim.orders, shots: sim.shots, winner: sim.winner, paused: !active(r) });
   }
 };
 var server = createServer(async (req, res) => {
@@ -864,7 +968,7 @@ wsServer.on("connection", (ws) => {
     }
     if (!active(r) || !r.begun || r.sim.winner) return;
     if (Date.now() - s.lastCommand < 55) return;
-    if (m.type === "order" || m.type === "move" || m.type === "titanAttack") {
+    if (m.type === "order" || m.type === "move" || m.type === "titanAttack" || m.type === "rally") {
       s.lastCommand = Date.now();
       if (!r.sim.command(p, m)) error(ws, "Order rejected. Check troop ownership, target, or Titan movement pattern.");
     }
@@ -896,7 +1000,7 @@ function bot(r) {
   if (sim.tick % 160 === 0) {
     const knight = sim.pieces.find((p) => p.owner === 2 && p.kind === "knight" && !p.target);
     if (knight) {
-      const dx = -CONFIG.knightJumpDistance, dy = knight.y < 500 ? 30 : -30;
+      const dx = -CONFIG.knightJumpDistance, dy = knight.y < 500 ? CONFIG.knightJumpDistance / 2 : -CONFIG.knightJumpDistance / 2;
       sim.command(2, { type: "move", pieceId: knight.id, x: knight.x + dx, y: knight.y + dy });
     }
   }
