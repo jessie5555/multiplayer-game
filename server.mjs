@@ -13,16 +13,25 @@ var CONFIG = {
   winTerritoryPercent: 0.75,
   startingTerritoryWidth: 140,
   startingTroops: 5e4,
-  neutralClaimCost: 0.18,
-  diffusionRate: 0.05,
-  directedFlowRate: 0.24,
-  roadSpeedMultiplier: 3,
+  neutralClaimCost: 0.012,
+  diffusionRate: 0.15,
+  directedFlowRate: 0.92,
+  directedStride: 4,
+  roadSpeedMultiplier: 7,
+  denseStrideBonus: 2,
+  denseThreshold: 2,
+  orderMinRadius: 20,
+  orderMaxRadius: 240,
+  orderDefaultRadius: 95,
+  orderSettleRadius: 18,
+  maxOrdersPerPlayer: 12,
   kingProductionPerTick: 300,
+  kingProductionRadius: 12,
   wallDefenseBonus: 1.5,
   wallDefenseRadius: 15,
-  wallRadius: 4,
+  wallRadius: 7,
   pieceHealth: { pawn: 5e3, bishop: 1500, rook: 2e3, knight: 800, king: 4e3, queen: 2300 },
-  pieceSpeed: { pawn: 0.2, bishop: 1, rook: 1, knight: 1.5, king: 0.3, queen: 1.1 },
+  pieceSpeed: { pawn: 0.5, bishop: 2.5, rook: 2.5, knight: 3.75, king: 0.75, queen: 2.75 },
   rookFireCooldownTicks: 50,
   rookRange: 120,
   rookDamage: 300,
@@ -32,8 +41,16 @@ var CONFIG = {
   queenRadius: 55,
   queenFlowBonus: 1.55,
   queenAttackBonus: 1.2,
-  contactRadius: 4,
-  contactDamage: 0.09,
+  contactRadius: 8,
+  siegeRadius: 13,
+  contactDamage: 0.2,
+  siegeDamage: 0.32,
+  focusedAttackBonus: 2.8,
+  titanAttackRange: 14,
+  titanAttackDamage: { pawn: 10, bishop: 18, rook: 12, knight: 45, king: 15, queen: 38 },
+  titanSupportRadius: 5,
+  titanSupportThreshold: 1.8,
+  titanSupportMaxBonus: 2,
   roomCapacity: 2,
   maxRooms: 2,
   reconnectGraceMs: 9e4
@@ -50,6 +67,16 @@ var Simulation = class {
   road;
   blocked;
   defense;
+  wallId;
+  orderId;
+  orderMass;
+  arrivalId1;
+  arrivalId2;
+  arrivalMass1;
+  arrivalMass2;
+  orderTable = [];
+  orders = [];
+  nextOrder = 1;
   commandAura;
   incoming1;
   incoming2;
@@ -68,6 +95,13 @@ var Simulation = class {
     this.density = new Float32Array(this.length);
     this.road = new Uint8Array(this.length);
     this.blocked = new Uint8Array(this.length);
+    this.wallId = new Uint16Array(this.length);
+    this.orderId = new Uint16Array(this.length);
+    this.orderMass = new Float32Array(this.length);
+    this.arrivalId1 = new Uint16Array(this.length);
+    this.arrivalId2 = new Uint16Array(this.length);
+    this.arrivalMass1 = new Float32Array(this.length);
+    this.arrivalMass2 = new Float32Array(this.length);
     this.defense = new Uint8Array(this.length);
     this.commandAura = new Uint8Array(this.length);
     this.incoming1 = new Float32Array(this.length);
@@ -92,7 +126,7 @@ var Simulation = class {
       const sx = (f) => p === 1 ? Math.floor(w * f) : n - 1 - Math.floor(w * f);
       const sy = (f) => clamp(Math.floor(n * f), 0, n - 1);
       for (let j = 0; j < 20; j++) this.addPiece(p, "pawn", sx(0.86), sy((j + 0.5) / 20));
-      this.addPiece(p, "king", sx(0.18), sy(0.5));
+      for (const y of [0.18, 0.5, 0.82]) this.addPiece(p, "king", sx(0.18), sy(y));
       this.addPiece(p, "queen", sx(0.44), sy(0.5));
       for (const y of [0.25, 0.75]) {
         this.addPiece(p, "rook", sx(0.62), sy(y));
@@ -113,17 +147,52 @@ var Simulation = class {
     return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < this.n && y < this.n;
   }
   command(player, cmd) {
-    if (this.winner || !cmd || !this.inBounds(cmd.x, cmd.y)) return false;
-    if (cmd.type === "target") {
-      this.targets[player - 1] = { x: cmd.x, y: cmd.y };
+    if (this.winner || !cmd) return false;
+    if (cmd.type === "order") {
+      if (!cmd.source || !cmd.target || !this.inBounds(cmd.source.x, cmd.source.y) || !this.inBounds(cmd.target.x, cmd.target.y) || !Number.isFinite(cmd.radius) || !["move", "attack", "defend"].includes(cmd.mode)) return false;
+      const titan = cmd.targetId === void 0 ? void 0 : this.pieces.find((p2) => p2.id === cmd.targetId);
+      if (cmd.targetId !== void 0 && (!titan || (cmd.mode === "attack" ? titan.owner === player : cmd.mode === "defend" ? titan.owner !== player : true))) return false;
+      if (cmd.mode === "attack" && !titan) return false;
+      const radius = clamp(Math.round(cmd.radius), CONFIG.orderMinRadius, CONFIG.orderMaxRadius);
+      let mass = 0;
+      this.circle(cmd.source.x, cmd.source.y, radius, (i) => {
+        if (this.owner[i] === player && !this.blocked[i]) mass += this.density[i];
+      });
+      if (mass < 0.01) return false;
+      const previous = this.orders.filter((o) => o.owner === player);
+      if (previous.length >= CONFIG.maxOrdersPerPlayer) {
+        const oldest = previous[0];
+        this.orderTable[oldest.id] = void 0;
+        this.orders = this.orders.filter((o) => o.id !== oldest.id);
+      }
+      if (this.nextOrder >= 65535) return false;
+      const order = { id: this.nextOrder++, owner: player, source: { ...cmd.source }, radius, target: titan ? { x: titan.x, y: titan.y } : { ...cmd.target }, mode: cmd.mode, targetId: titan?.id, mass };
+      this.orders.push(order);
+      this.orderTable[order.id] = order;
+      this.circle(cmd.source.x, cmd.source.y, radius, (i) => {
+        if (this.owner[i] === player && !this.blocked[i]) {
+          this.orderId[i] = order.id;
+          this.orderMass[i] = this.density[i];
+        }
+      });
+      this.targets[player - 1] = order.target;
       return true;
     }
-    if (cmd.type !== "move") return false;
+    if (cmd.type === "titanAttack") {
+      const p2 = this.pieces.find((p3) => p3.id === cmd.pieceId && p3.owner === player), q = this.pieces.find((p3) => p3.id === cmd.targetId && p3.owner !== player);
+      if (!p2 || !q) return false;
+      p2.attackId = q.id;
+      p2.target = null;
+      p2.credit = 0;
+      return true;
+    }
+    if (cmd.type !== "move" || !this.inBounds(cmd.x, cmd.y)) return false;
     const p = this.pieces.find((x) => x.id === cmd.pieceId && x.owner === player);
     if (!p) return false;
     const dx = cmd.x - p.x, dy = cmd.y - p.y, ax = Math.abs(dx), ay = Math.abs(dy);
     if (!dx && !dy) {
       p.target = null;
+      p.attackId = void 0;
       return true;
     }
     const line = dx === 0 || dy === 0, diag = ax === ay;
@@ -147,7 +216,8 @@ var Simulation = class {
         break;
     }
     if (!legal) return false;
-    if (p.kind === "knight" && this.blocked[this.at(cmd.x, cmd.y)] === other(player)) return false;
+    if (this.wallId[this.at(cmd.x, cmd.y)] && this.wallId[this.at(cmd.x, cmd.y)] !== p.id) return false;
+    p.attackId = void 0;
     p.target = { x: cmd.x, y: cmd.y };
     return true;
   }
@@ -156,21 +226,51 @@ var Simulation = class {
   }
   rebuildInfluence() {
     this.blocked.fill(0);
+    this.wallId.fill(0);
     this.defense.fill(0);
     this.commandAura.fill(0);
     for (const p of this.pieces) {
       if (p.kind === "pawn") {
-        this.circle(p.x, p.y, CONFIG.wallRadius, (i) => this.blocked[i] = p.owner);
+        this.circle(p.x, p.y, CONFIG.wallRadius, (i) => {
+          this.blocked[i] = p.owner;
+          this.wallId[i] = p.id;
+        });
         this.circle(p.x, p.y, CONFIG.wallDefenseRadius, (i) => this.defense[i] |= p.owner);
       }
       if (p.kind === "queen") this.circle(p.x, p.y, CONFIG.queenRadius, (i) => this.commandAura[i] |= p.owner);
     }
+    for (const p of this.pieces) if (p.kind === "pawn") this.circle(p.x, p.y, CONFIG.wallRadius, (i) => {
+      const mass = this.density[i];
+      if (mass <= 0) return;
+      const x = i % this.n, y = Math.floor(i / this.n), dx = x - p.x, dy = y - p.y;
+      let j = -1;
+      for (let r = CONFIG.wallRadius + 1; r <= CONFIG.wallRadius + 4 && j < 0; r++) {
+        const angle = Math.atan2(dy, dx);
+        for (let a = 0; a < 8; a++) {
+          const rad = angle + a * Math.PI / 4, xx = p.x + Math.round(Math.cos(rad) * r), yy = p.y + Math.round(Math.sin(rad) * r);
+          if (this.inBounds(xx, yy)) {
+            const k = this.at(xx, yy);
+            if (!this.blocked[k] && (!this.owner[k] || this.owner[k] === this.owner[i])) {
+              j = k;
+              break;
+            }
+          }
+        }
+      }
+      if (j >= 0) {
+        if (!this.owner[j]) this.owner[j] = this.owner[i];
+        this.density[j] += mass;
+        this.density[i] = 0;
+        this.orderMass[i] = 0;
+        this.orderId[i] = 0;
+      }
+    });
     this.influenceDirty = false;
   }
   landKnight(p) {
     const cells = [];
     this.circle(p.x, p.y, CONFIG.knightLandingRadius, (i) => {
-      if (this.blocked[i] !== other(p.owner)) cells.push(i);
+      if (!this.blocked[i]) cells.push(i);
     });
     const portion = CONFIG.knightSpawnTroops / Math.max(1, cells.length);
     for (const i of cells) {
@@ -187,15 +287,50 @@ var Simulation = class {
   }
   movePieces() {
     for (const p of this.pieces) {
+      if (p.attackId) {
+        const q = this.pieces.find((q2) => q2.id === p.attackId && q2.owner !== p.owner && q2.hp > 0);
+        if (!q) {
+          p.attackId = void 0;
+          p.target = null;
+        } else {
+          const dx = q.x - p.x, dy = q.y - p.y, dist = Math.hypot(dx, dy), range = p.kind === "rook" ? CONFIG.rookRange : CONFIG.titanAttackRange + (q.kind === "pawn" ? CONFIG.wallRadius : 0);
+          if (dist <= range && (p.kind !== "rook" || dx === 0 || dy === 0)) {
+            p.target = null;
+            p.credit = 0;
+            continue;
+          }
+          if (p.kind === "knight") {
+            if (!p.target) {
+              let best = dist;
+              for (const [a, b] of [[60, 30], [60, -30], [-60, 30], [-60, -30], [30, 60], [30, -60], [-30, 60], [-30, -60]]) {
+                const x = p.x + a, y = p.y + b, d = Math.hypot(q.x - x, q.y - y);
+                if (this.inBounds(x, y) && !this.blocked[this.at(x, y)] && d < best) {
+                  best = d;
+                  p.target = { x, y };
+                }
+              }
+            }
+          } else if (p.kind === "bishop") {
+            const amount = Math.max(1, Math.min(Math.abs(dx) || Math.abs(dy), Math.abs(dy) || Math.abs(dx)));
+            p.target = { x: clamp(p.x + Math.sign(dx || 1) * amount, 0, this.n - 1), y: clamp(p.y + Math.sign(dy || 1) * amount, 0, this.n - 1) };
+          } else if (Math.abs(dx) > Math.abs(dy) && (p.kind !== "pawn" || (p.owner === 1 ? dx > 0 : dx < 0))) p.target = { x: q.x, y: p.y };
+          else p.target = { x: p.x, y: q.y };
+        }
+      }
       if (!p.target) {
         p.credit = 0;
         continue;
       }
-      p.credit += CONFIG.pieceSpeed[p.kind];
+      let support = 0, tiles = 0;
+      this.circle(p.x, p.y, CONFIG.titanSupportRadius, (i) => {
+        tiles++;
+        if (this.owner[i] === p.owner) support += this.density[i];
+      });
+      p.credit += CONFIG.pieceSpeed[p.kind] * (1 + Math.min(1, support / (Math.max(1, tiles) * CONFIG.titanSupportThreshold)) * (CONFIG.titanSupportMaxBonus - 1));
       if (p.kind === "knight") {
         if (p.credit < CONFIG.knightJumpDistance / 2) continue;
         const { x, y } = p.target;
-        if (this.blocked[this.at(x, y)] === other(p.owner) || this.pieces.some((q) => q.id !== p.id && q.x === x && q.y === y)) {
+        if (this.blocked[this.at(x, y)] !== 0 || this.pieces.some((q) => q.id !== p.id && q.x === x && q.y === y)) {
           p.target = null;
           p.credit = 0;
           continue;
@@ -209,7 +344,12 @@ var Simulation = class {
       }
       while (p.credit >= 1 && p.target) {
         const dx = Math.sign(p.target.x - p.x), dy = Math.sign(p.target.y - p.y), x = p.x + dx, y = p.y + dy;
-        if (!this.inBounds(x, y) || this.blocked[this.at(x, y)] === other(p.owner) || this.pieces.some((q) => q.id !== p.id && q.x === x && q.y === y)) {
+        let obstruction = !this.inBounds(x, y) || this.wallId[this.at(x, y)] !== 0 && this.wallId[this.at(x, y)] !== p.id || this.pieces.some((q) => q.id !== p.id && q.x === x && q.y === y);
+        if (!obstruction && p.kind === "pawn") this.circle(x, y, CONFIG.wallRadius, (i) => {
+          if (this.wallId[i] && this.wallId[i] !== p.id) obstruction = true;
+        });
+        if (!obstruction && p.kind === "pawn" && this.pieces.some((q) => q.id !== p.id && Math.hypot(q.x - x, q.y - y) <= CONFIG.wallRadius)) obstruction = true;
+        if (obstruction) {
           p.target = null;
           p.credit = 0;
           break;
@@ -219,7 +359,10 @@ var Simulation = class {
         p.y = y;
         p.credit--;
         if (p.kind === "bishop") this.road[this.at(x, y)] = 1;
-        if (p.kind === "pawn" || p.kind === "queen") this.influenceDirty = true;
+        if (p.kind === "pawn" || p.kind === "queen") {
+          this.influenceDirty = true;
+          if (p.kind === "pawn") this.rebuildInfluence();
+        }
         if (x === p.target.x && y === p.target.y) {
           p.target = null;
           p.credit = 0;
@@ -231,8 +374,8 @@ var Simulation = class {
   produce() {
     for (const p of this.pieces) if (p.kind === "king") {
       const cells = [];
-      this.circle(p.x, p.y, 5, (i) => {
-        if (this.owner[i] === p.owner || this.owner[i] === 0 && this.blocked[i] !== other(p.owner)) cells.push(i);
+      this.circle(p.x, p.y, CONFIG.kingProductionRadius, (i) => {
+        if (!this.blocked[i] && (this.owner[i] === p.owner || this.owner[i] === 0)) cells.push(i);
       });
       const portion = CONFIG.kingProductionPerTick / Math.max(cells.length, 1);
       for (const i of cells) {
@@ -245,87 +388,175 @@ var Simulation = class {
     }
   }
   flow() {
-    const n = this.n, own = this.owner, den = this.density, blocked = this.blocked, road = this.road, a = this.incoming1, b = this.incoming2, sent = this.sent, aura = this.commandAura;
+    const n = this.n, own = this.owner, den = this.density, blocked = this.blocked, road = this.road, a = this.incoming1, b = this.incoming2, sent = this.sent, aura = this.commandAura, ids = this.orderId, mass = this.orderMass;
+    const ai = this.arrivalId1, bi = this.arrivalId2, am = this.arrivalMass1, bm = this.arrivalMass2;
     a.fill(0);
     b.fill(0);
     sent.fill(0);
+    ai.fill(0);
+    bi.fill(0);
+    am.fill(0);
+    bm.fill(0);
+    const stops = /* @__PURE__ */ new Map();
+    for (const order of this.orders) {
+      order.mass = 0;
+      if (order.targetId !== void 0) {
+        const target = this.pieces.find((p) => p.id === order.targetId && p.hp > 0);
+        if (target) order.target = { x: target.x, y: target.y };
+        else {
+          this.orderTable[order.id] = void 0;
+        }
+        if (order.mode === "attack") stops.set(order.id, target?.kind === "pawn" ? 8 : 4);
+      }
+    }
     for (let y = 0, i = 0; y < n; y++) for (let x = 0; x < n; x++, i++) {
       const p = own[i], d = den[i];
-      if (!p || d < 1e-4) continue;
-      const inc = p === 1 ? a : b, enemy = other(p), target = this.targets[p - 1], boost = (road[i] ? CONFIG.roadSpeedMultiplier : 1) * (aura[i] & p ? CONFIG.queenFlowBonus : 1);
-      let spent = 0;
-      const dx = target ? target.x - x : 0, dy = target ? target.y - y : 0;
+      if (!p || d < 1e-4 || blocked[i]) continue;
+      const inc = p === 1 ? a : b, arrId = p === 1 ? ai : bi, arrMass = p === 1 ? am : bm;
+      const order = this.orderTable[ids[i]], tag = order && order.owner === p ? Math.min(mass[i], d) : 0;
+      let tagged = tag, spent = 0;
+      if (order && tagged > 0) {
+        let goalX = order.target.x, goalY = order.target.y;
+        if (order.mode === "move") {
+          const vx = order.target.x - order.source.x, vy = order.target.y - order.source.y, len = Math.hypot(vx, vy);
+          if (len > 0) {
+            const ux = vx / len, uy = vy / len, remaining = Math.max(0, (order.target.x - x) * ux + (order.target.y - y) * uy);
+            goalX = clamp(Math.round(x + ux * remaining), 0, n - 1);
+            goalY = clamp(Math.round(y + uy * remaining), 0, n - 1);
+          }
+        }
+        const dx = goalX - x, dy = goalY - y, dist = Math.max(Math.abs(dx), Math.abs(dy));
+        const stop = stops.get(order.id) ?? CONFIG.orderSettleRadius;
+        if (dist > stop) {
+          let xx = x, yy = y, j = i;
+          const maxStride = CONFIG.directedStride * CONFIG.roadSpeedMultiplier;
+          for (let k = 0; k < maxStride; k++) {
+            const tx = goalX - xx, ty = goalY - yy;
+            if (Math.max(Math.abs(tx), Math.abs(ty)) <= stop) break;
+            let best = -Infinity, bx = xx, by = yy, bj = -1;
+            const gx = xx + Math.sign(tx), gy = yy + Math.sign(ty), gi = gy * n + gx;
+            if (!blocked[gi] && (!tx || !ty || !blocked[yy * n + gx] && !blocked[gy * n + xx]) && !road[j] && !(road[gi] || road[yy * n + gx] || road[gy * n + xx])) {
+              best = 1;
+              bx = gx;
+              by = gy;
+              bj = gi;
+            } else for (let dir = 0; dir < 9; dir++) {
+              const ux = dir % 3 - 1, uy = Math.floor(dir / 3) - 1;
+              if (!ux && !uy) continue;
+              const nx = xx + ux, ny = yy + uy;
+              if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+              const ni = ny * n + nx;
+              if (blocked[ni] || ni === i && k > 0) continue;
+              if (ux && uy && (blocked[yy * n + nx] || blocked[ny * n + xx])) continue;
+              const improvement = Math.max(Math.abs(tx), Math.abs(ty)) - Math.max(Math.abs(goalX - nx), Math.abs(goalY - ny));
+              const man = Math.abs(tx) + Math.abs(ty) - Math.abs(goalX - nx) - Math.abs(goalY - ny);
+              const score = improvement * 5 + man * 0.7 + (road[ni] && man >= 0 ? 5 : 0) + (own[ni] === p ? 0.12 : 0);
+              if (score > best) {
+                best = score;
+                bx = nx;
+                by = ny;
+                bj = ni;
+              }
+            }
+            if (bj < 0 || best < -1) break;
+            xx = bx;
+            yy = by;
+            j = bj;
+            if (own[j] !== p || k >= CONFIG.directedStride + (d >= CONFIG.denseThreshold ? CONFIG.denseStrideBonus : 0) - 1 && !road[j]) break;
+          }
+          if (j !== i) {
+            const amount = Math.min(tagged, tagged * CONFIG.directedFlowRate * (aura[i] & p ? 1.12 : 1));
+            if (amount > 0 && (own[j] !== 0 || amount > CONFIG.neutralClaimCost)) {
+              inc[j] += amount;
+              spent += amount;
+              tagged -= amount;
+              if (arrId[j] === order.id) arrMass[j] += amount;
+              else if (amount > arrMass[j]) {
+                arrId[j] = order.id;
+                arrMass[j] = amount;
+              }
+            }
+          }
+        } else if (order.mode === "move") {
+          tagged = 0;
+        }
+      }
+      mass[i] = tagged;
+      ids[i] = tagged > 1e-4 ? ids[i] : 0;
+      const idle = Math.max(0, d - tag);
+      let natural = 0;
       for (let dir = 0; dir < 4; dir++) {
-        let j = -1, toward = false;
-        if (dir === 0 && x > 0) {
-          j = i - 1;
-          toward = dx < 0;
-        }
-        if (dir === 1 && x < n - 1) {
-          j = i + 1;
-          toward = dx > 0;
-        }
-        if (dir === 2 && y > 0) {
-          j = i - n;
-          toward = dy < 0;
-        }
-        if (dir === 3 && y < n - 1) {
-          j = i + n;
-          toward = dy > 0;
-        }
-        if (j < 0 || blocked[j] === enemy) continue;
-        let amount = own[j] === p ? Math.max(0, d - den[j]) * CONFIG.diffusionRate : d * CONFIG.diffusionRate;
-        if (toward) {
-          const axes = (dx !== 0 ? 1 : 0) + (dy !== 0 ? 1 : 0);
-          amount += d * CONFIG.directedFlowRate * boost / axes;
-        }
-        amount = Math.min(amount, d * 0.85 - spent);
+        const j = dir === 0 ? x > 0 ? i - 1 : -1 : dir === 1 ? x < n - 1 ? i + 1 : -1 : dir === 2 ? y > 0 ? i - n : -1 : y < n - 1 ? i + n : -1;
+        if (j < 0 || blocked[j]) continue;
+        let amount = own[j] === p ? Math.max(0, idle - Math.max(0, den[j] - mass[j])) * CONFIG.diffusionRate : idle * CONFIG.diffusionRate;
+        if (road[i] && road[j]) amount *= 2;
+        amount = Math.min(amount, idle * 0.85 - natural);
         if (amount <= 0 || own[j] === 0 && amount <= CONFIG.neutralClaimCost) continue;
         inc[j] += amount;
-        spent += amount;
+        natural += amount;
       }
-      sent[i] = spent;
+      sent[i] = spent + natural;
     }
     for (let i = 0; i < this.length; i++) {
       const p = own[i], remaining = Math.max(0, den[i] - sent[i]), f1 = a[i] + (p === 1 ? remaining : 0), f2 = b[i] + (p === 2 ? remaining : 0);
       if (!f1 && !f2) {
         den[i] = 0;
+        ids[i] = 0;
+        mass[i] = 0;
         continue;
       }
+      let winner = 1, left = 0;
       if (!f1 || !f2) {
-        const winner = f1 ? 1 : 2, v = f1 || f2;
-        if (p === winner) {
-          den[i] = v;
-          continue;
+        winner = f1 ? 1 : 2;
+        left = f1 || f2;
+      } else {
+        const v1 = f1 * (p === 1 && this.defense[i] & 1 ? CONFIG.wallDefenseBonus : 1) * (aura[i] & 1 ? CONFIG.queenAttackBonus : 1), v2 = f2 * (p === 2 && this.defense[i] & 2 ? CONFIG.wallDefenseBonus : 1) * (aura[i] & 2 ? CONFIG.queenAttackBonus : 1);
+        if (v1 > v2) {
+          winner = 1;
+          left = f1 * (1 - v2 / v1);
+        } else if (v2 > v1) {
+          winner = 2;
+          left = f2 * (1 - v1 / v2);
         }
-        if (p === 0 && v <= CONFIG.neutralClaimCost) {
-          den[i] = 0;
-          continue;
-        }
-        if (p === 0) den[i] = v - CONFIG.neutralClaimCost;
-        else den[i] = v;
-        own[i] = winner;
+      }
+      if (p === 0) left -= CONFIG.neutralClaimCost;
+      if (left <= 1e-5) {
+        den[i] = 0;
+        ids[i] = 0;
+        mass[i] = 0;
         continue;
       }
-      const v1 = f1 * (p === 1 && this.defense[i] & 1 ? CONFIG.wallDefenseBonus : 1) * (aura[i] & 1 ? CONFIG.queenAttackBonus : 1), v2 = f2 * (p === 2 && this.defense[i] & 2 ? CONFIG.wallDefenseBonus : 1) * (aura[i] & 2 ? CONFIG.queenAttackBonus : 1);
-      if (v1 > v2) {
-        const left = f1 * (1 - v2 / v1);
-        if (p === 0 && left <= CONFIG.neutralClaimCost) {
-          den[i] = 0;
-          continue;
-        }
-        own[i] = 1;
-        den[i] = Math.max(0, left - (p === 0 ? CONFIG.neutralClaimCost : 0));
-      } else if (v2 > v1) {
-        const left = f2 * (1 - v1 / v2);
-        if (p === 0 && left <= CONFIG.neutralClaimCost) {
-          den[i] = 0;
-          continue;
-        }
-        own[i] = 2;
-        den[i] = Math.max(0, left - (p === 0 ? CONFIG.neutralClaimCost : 0));
-      } else den[i] = 0;
+      own[i] = winner;
+      den[i] = left;
+      const oldId = p === winner ? ids[i] : 0, oldMass = p === winner ? mass[i] : 0, inId = winner === 1 ? ai[i] : bi[i], inMass = winner === 1 ? am[i] : bm[i];
+      let id = 0, amount = 0;
+      if (oldId && oldId === inId) {
+        id = oldId;
+        amount = oldMass + inMass;
+      } else if (inMass > oldMass) {
+        id = inId;
+        amount = inMass;
+      } else {
+        id = oldId;
+        amount = oldMass;
+      }
+      const surviving = this.orderTable[id];
+      if (surviving && surviving.owner === winner) {
+        ids[i] = id;
+        mass[i] = Math.min(left, amount * left / (winner === 1 ? f1 : f2));
+        surviving.mass += mass[i];
+      } else {
+        ids[i] = 0;
+        mass[i] = 0;
+      }
     }
+    this.orders = this.orders.filter((o) => {
+      if (!this.orderTable[o.id] || o.mass < 0.05) {
+        this.orderTable[o.id] = void 0;
+        return false;
+      }
+      return true;
+    });
   }
   artillery() {
     for (const p of this.pieces) if (p.kind === "rook") {
@@ -350,18 +581,39 @@ var Simulation = class {
             q.hp -= hit * 0.35;
             budget -= hit;
           }
-          if (this.blocked[i] === other(p.owner)) break;
+          if (this.blocked[i]) break;
         }
       }
     }
   }
   contact() {
     for (const p of this.pieces) {
-      let enemy = 0;
-      this.circle(p.x, p.y, CONFIG.contactRadius, (i) => {
-        if (this.owner[i] === other(p.owner)) enemy += this.density[i];
+      let enemy = 0, focused = 0;
+      const radius = p.kind === "pawn" ? CONFIG.siegeRadius : CONFIG.contactRadius;
+      this.circle(p.x, p.y, radius, (i) => {
+        if (this.owner[i] === other(p.owner)) {
+          enemy += this.density[i];
+          const order = this.orderTable[this.orderId[i]];
+          if (order?.mode === "attack" && order.targetId === p.id) focused += Math.min(this.density[i], this.orderMass[i]);
+        }
       });
-      p.hp -= enemy * CONFIG.contactDamage;
+      p.hp -= (enemy + focused * (CONFIG.focusedAttackBonus - 1)) * (p.kind === "pawn" ? CONFIG.siegeDamage : CONFIG.contactDamage);
+    }
+    for (const p of this.pieces) if (p.attackId && p.hp > 0) {
+      const q = this.pieces.find((q2) => q2.id === p.attackId && q2.owner !== p.owner && q2.hp > 0);
+      if (!q) continue;
+      const range = p.kind === "rook" ? CONFIG.rookRange : CONFIG.titanAttackRange + (q.kind === "pawn" ? CONFIG.wallRadius : 0), dx = q.x - p.x, dy = q.y - p.y;
+      if (Math.hypot(dx, dy) > range || p.kind === "rook" && dx !== 0 && dy !== 0) continue;
+      const steps = Math.max(Math.abs(dx), Math.abs(dy));
+      let obstructed = false;
+      for (let k = 1; k < steps; k++) {
+        const id = this.wallId[this.at(Math.round(p.x + dx * k / steps), Math.round(p.y + dy * k / steps))];
+        if (id && id !== q.id && id !== p.id) {
+          obstructed = true;
+          break;
+        }
+      }
+      if (!obstructed) q.hp -= CONFIG.titanAttackDamage[p.kind];
     }
     const old = this.pieces.length;
     this.pieces = this.pieces.filter((p) => p.hp > 0);
@@ -383,9 +635,10 @@ var Simulation = class {
   step() {
     if (this.winner) return;
     this.tick++;
-    this.movePieces();
+    if (this.influenceDirty) this.rebuildInfluence();
     this.produce();
     this.flow();
+    this.movePieces();
     this.artillery();
     this.contact();
     this.refreshStats();
@@ -395,7 +648,7 @@ var Simulation = class {
   renderMap(size = CONFIG.renderSize) {
     const out = new Uint8Array(size * size * 3), scale = this.n / size;
     for (let y = 0, k = 0; y < size; y++) for (let x = 0; x < size; x++, k += 3) {
-      let a = 0, b = 0, d1 = 0, d2 = 0, r = 0;
+      let a = 0, b = 0, d1 = 0, d2 = 0, r = 0, wall = 0;
       const y0 = Math.floor(y * scale), y1 = Math.floor((y + 1) * scale), x0 = Math.floor(x * scale), x1 = Math.floor((x + 1) * scale);
       for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) {
         const i = this.at(xx, yy);
@@ -407,9 +660,10 @@ var Simulation = class {
           d2 += this.density[i];
         }
         r |= this.road[i];
+        wall |= this.blocked[i];
       }
       const area = Math.max(1, (y1 - y0) * (x1 - x0));
-      out[k] = (a || b ? a >= b ? 1 : 2 : 0) | (r ? 4 : 0);
+      out[k] = (a || b ? a >= b ? 1 : 2 : 0) | (r ? 4 : 0) | (wall ? 8 : 0);
       out[k + 1] = clamp(Math.round(Math.log1p(d1 / area) * 65), 0, 255);
       out[k + 2] = clamp(Math.round(Math.log1p(d2 / area) * 65), 0, 255);
     }
@@ -465,7 +719,7 @@ var sendState = (r, force = false) => {
     const packet = encodeMap(map, force ? null : s.previous, sim.tick);
     s.socket.send(packet, { binary: true });
     s.previous = map;
-    json(s.socket, { type: "state", tick: sim.tick, stats: sim.stats, pieces: sim.pieces, targets: sim.targets, winner: sim.winner, paused: !active(r) });
+    json(s.socket, { type: "state", tick: sim.tick, stats: sim.stats, pieces: sim.pieces, targets: sim.targets, orders: sim.orders, winner: sim.winner, paused: !active(r) });
   }
 };
 var server = createServer(async (req, res) => {
@@ -610,9 +864,9 @@ wsServer.on("connection", (ws) => {
     }
     if (!active(r) || !r.begun || r.sim.winner) return;
     if (Date.now() - s.lastCommand < 55) return;
-    if (m.type === "target" || m.type === "move") {
+    if (m.type === "order" || m.type === "move" || m.type === "titanAttack") {
       s.lastCommand = Date.now();
-      if (!r.sim.command(p, m)) error(ws, "Illegal move. Check the Titan movement pattern.");
+      if (!r.sim.command(p, m)) error(ws, "Order rejected. Check troop ownership, target, or Titan movement pattern.");
     }
   });
   ws.on("close", () => {
@@ -637,7 +891,7 @@ function bot(r) {
   if (sim.tick % 30 === 0) {
     const king = sim.pieces.find((p) => p.owner === 1 && p.kind === "king");
     const y = king ? king.y : 500;
-    sim.command(2, { type: "target", x: Math.max(0, 350 + Math.round(Math.sin(sim.tick / 100) * 140)), y: Math.max(0, Math.min(999, y + Math.round(Math.cos(sim.tick / 80) * 140))) });
+    sim.command(2, { type: "order", source: { x: Math.max(200, 840 - Math.floor(sim.tick / 25)), y }, radius: 160, target: { x: Math.max(0, 350 + Math.round(Math.sin(sim.tick / 100) * 140)), y: Math.max(0, Math.min(999, y + Math.round(Math.cos(sim.tick / 80) * 140))) }, mode: "move" });
   }
   if (sim.tick % 160 === 0) {
     const knight = sim.pieces.find((p) => p.owner === 2 && p.kind === "knight" && !p.target);
